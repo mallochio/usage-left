@@ -241,8 +241,7 @@ func normalizeChatGPTCookie(raw string) string {
 	return v
 }
 
-func chatgptWebUsage(ctx context.Context) (ProviderResult, bool, error) {
-	var cookie, access, source string
+func resolveChatGPTWebAuth() (cookie, access, source string) {
 	for _, name := range []string{"CHATGPT_SESSION_COOKIE", "CHATGPT_COOKIE"} {
 		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
 			cookie = normalizeChatGPTCookie(v)
@@ -262,6 +261,11 @@ func chatgptWebUsage(ctx context.Context) (ProviderResult, bool, error) {
 			source = "env CHATGPT_ACCESS_TOKEN"
 		}
 	}
+	return cookie, access, source
+}
+
+func chatgptWebUsage(ctx context.Context) (ProviderResult, bool, error) {
+	cookie, access, source := resolveChatGPTWebAuth()
 	if cookie == "" && access == "" {
 		return ProviderResult{}, false, nil
 	}
@@ -368,6 +372,18 @@ func resolveClaudeSessionKey() (key, source string) {
 		}
 	}
 	return "", ""
+}
+
+func claudeWebCookieHeader(sessionKey string) string {
+	for _, name := range []string{"CLAUDE_WEB_COOKIE", "CLAUDE_SESSION_COOKIE"} {
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+			v = regexp.MustCompile(`(?i)^cookie:\s*`).ReplaceAllString(v, "")
+			if strings.Contains(v, "sessionKey=") {
+				return v
+			}
+		}
+	}
+	return "sessionKey=" + sessionKey
 }
 
 func isCloudflareChallenge(resp *http.Response, body []byte) bool {

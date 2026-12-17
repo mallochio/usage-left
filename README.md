@@ -16,7 +16,7 @@ cd usage-left
 
 `install.sh` copies the right binary to `~/.local/bin/usage-left` (override with `INSTALL_DIR=...`). Add `~/.local/bin` to your `PATH` if it is not already there.
 
-Or build from source (Go 1.22+):
+Or build from source (Go 1.24+):
 
 ```bash
 go build -trimpath -ldflags='-s -w' -o usage-left .
@@ -25,13 +25,16 @@ go build -trimpath -ldflags='-s -w' -o usage-left .
 ## Usage
 
 ```bash
-usage-left                 # all four providers
+usage-left                 # interactive TUI in a terminal
 usage-left claude opencode # only selected providers
+usage-left --plain         # plain text instead of the TUI
 usage-left --json          # machine-readable output
 usage-left --help
 ```
 
-Example output shape:
+In a terminal, `usage-left` opens a Bubble Tea TUI with provider cards, coloured progress bars for remaining allowance, reset times, and a status header. Keys: `r` refresh, `tab` / `shift+tab` cycle provider filter, `1`-`4` filter to a provider, `a` / `0` / `esc` show all, `q` quit. Piped or non-terminal output falls back to plain text automatically.
+
+Plain-text example:
 
 ```text
 OpenCode Go (Go) · via ~/.local/share/opencode/opencode.db
@@ -136,15 +139,23 @@ When a primary source fails, `usage-left` tries ad hoc local scrapers before giv
 - **ChatGPT**
   1. `codex app-server --stdio` JSON-RPC `account/rateLimits/read`, if `codex` is on `PATH`. This uses Codex's own login and refreshes its token the way Codex does.
   2. ChatGPT web session cookie: set `CHATGPT_SESSION_COOKIE` (or `CHATGPT_COOKIE`) to the full `Cookie:` header from a logged-in chatgpt.com request, or `CHATGPT_SESSION_TOKEN` to the bare `__Secure-next-auth.session-token` value, or `CHATGPT_ACCESS_TOKEN` to a bearer token. `usage-left` exchanges the cookie at `/api/auth/session` and calls `/backend-api/wham/usage`. Copy the `.0` / `.1` session-token shards and `oai-sc` if present; partial cookies will fail.
+  3. Firecrawl scrape of `https://chatgpt.com/codex/settings/usage` (override with `CHATGPT_USAGE_URL`) when `FIRECRAWL_API_KEY` and a ChatGPT cookie are set. See below.
 - **Claude**
   1. claude.ai web session key: set `CLAUDE_AI_SESSION_KEY` / `CLAUDE_WEB_SESSION_KEY` / `CLAUDE_SESSION_KEY`, or `CLAUDE_WEB_COOKIE` / `CLAUDE_SESSION_COOKIE` containing `sessionKey=...`. It calls `/api/organizations`, picks the org with the `chat` capability, then calls `/api/organizations/{id}/usage`. Claude.ai may answer a Cloudflare challenge to a plain HTTP client; if that happens, the CLI fallback is tried next.
   2. `claude -p "/usage" --output-format json` text scraper, if `claude` is on `PATH`. It parses the `Current session`, `Current week (all models)`, and per-model weekly lines. This is handled locally by Claude Code and spends no quota.
+  3. Firecrawl scrape of `https://claude.ai/settings/usage` (override with `CLAUDE_USAGE_URL`) when `FIRECRAWL_API_KEY` and a Claude session cookie/key are set. See below.
 - **OpenCode Go**
   - `opencode api GET /api/experimental/usage/limits`, if `opencode` is on `PATH`, reading the local OpenCode server's Go meters.
 - **Fireworks Nexus Pro**
   - Already uses the same private gateway endpoints as the Nexus desktop app, so there is no additional web scraper. Key lookup falls back through env, Keychain, `~/.nexus/config.json`, and `nexus key export --stored-only`.
 
 Web-session and CLI scrapers rely on undocumented or UI-level behavior and may break when the provider changes its app. The primary API/CLI paths are tried first.
+
+### Firecrawl fallback
+
+If `FIRECRAWL_API_KEY` is set, `usage-left` uses the official Firecrawl Go SDK as a last-resort scraper for the ChatGPT and Claude web usage pages when the direct web-session request fails (for example, on a Cloudflare challenge). It sends the page URL, the session cookie header, and a JSON schema asking Firecrawl to extract the usage windows; the result is validated and labelled `via Firecrawl scrape (...)` in the output.
+
+**Privacy note:** Firecrawl receives the session cookie header for that scrape. Use a self-hosted Firecrawl by setting `FIRECRAWL_API_URL`, or leave `FIRECRAWL_API_KEY` unset to keep everything local. The direct local web-session API and CLI scrapers are always tried before Firecrawl. Firecrawl extraction is best effort and adds a note to the result when used.
 
 ## Credentials and safety
 
@@ -160,4 +171,4 @@ Web-session and CLI scrapers rely on undocumented or UI-level behavior and may b
 go test ./...
 ```
 
-The tests use real response shapes from the providers' APIs and CLIs (Codex `wham/usage`, Codex app-server `account/rateLimits/read`, Claude legacy and `limits` payloads, Claude `/usage` text, Nexus `nexusPlanUsage`, OpenCode Go meters and local API) against mock HTTP servers, fake CLI binaries, and temporary credential files/SQLite databases. The live endpoints were also checked unauthenticated (all return 401 without a key); authenticated live calls require your own logins.
+The tests use real response shapes from the providers' APIs and CLIs (Codex `wham/usage`, Codex app-server `account/rateLimits/read`, Claude legacy and `limits` payloads, Claude `/usage` text, Nexus `nexusPlanUsage`, OpenCode Go meters and local API) against mock HTTP servers, fake CLI binaries, and temporary credential files/SQLite databases. They also cover the Bubble Tea TUI model and Firecrawl fallback requests against a mock Firecrawl API. The live endpoints were also checked unauthenticated (all return 401 without a key); authenticated live calls require your own logins.

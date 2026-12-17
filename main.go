@@ -29,7 +29,7 @@ import (
 	"time"
 )
 
-const version = "1.1.0"
+const version = "1.2.0"
 
 var (
 	httpClient = &http.Client{Timeout: 15 * time.Second}
@@ -835,6 +835,11 @@ func fetchChatGPT(ctx context.Context) ProviderResult {
 	} else if attempted {
 		failures = append(failures, "ChatGPT web session: "+fallbackFailure(err, res))
 	}
+	if res, attempted, err := chatgptFirecrawlUsage(ctx); err == nil && res.OK {
+		return res
+	} else if attempted {
+		failures = append(failures, "Firecrawl: "+fallbackFailure(err, res))
+	}
 	if len(failures) > 0 {
 		primary.Error = primary.Error + " Fallbacks failed: " + strings.Join(failures, "; ") + "."
 	}
@@ -1196,6 +1201,12 @@ func fetchClaude(ctx context.Context) ProviderResult {
 		return res
 	} else if attempted {
 		failures = append(failures, "claude CLI: "+fallbackFailure(err, res))
+	}
+	if res, attempted, err := claudeFirecrawlUsage(ctx, plan); err == nil && res.OK {
+		res.Plan = firstNonEmpty(res.Plan, plan)
+		return res
+	} else if attempted {
+		failures = append(failures, "Firecrawl: "+fallbackFailure(err, res))
 	}
 	if len(failures) > 0 {
 		primary.Error = primary.Error + " Fallbacks failed: " + strings.Join(failures, "; ") + "."
@@ -2049,7 +2060,7 @@ func usage() string {
 	return `usage-left — remaining usage on ChatGPT, Claude, Fireworks Nexus Pro, and OpenCode Go
 
 Usage:
-  usage-left [--json] [provider ...]
+  usage-left [--json | --plain] [provider ...]
 
 Providers:
   chatgpt    (alias: codex)
@@ -2059,12 +2070,17 @@ Providers:
 
 Options:
   --json       Print machine-readable JSON
+  --plain      Print plain text instead of the interactive TUI
   -h, --help   Show this help
   --version    Show version
 
+In a terminal usage-left opens an interactive TUI (r refresh, tab filter,
+a all, 1-4 filter to a provider, q quit). Piped output uses plain text.
+
 Credentials are read from each provider's own local login files, the macOS
 Keychain, or environment variables. Nothing is written to disk. If a primary
-source fails, local CLI and web-session cookie fallbacks are tried.
+source fails, local CLI, web-session cookie, and (when FIRECRAWL_API_KEY is set)
+Firecrawl scrapers are tried.
 `
 }
 
@@ -2100,6 +2116,7 @@ func runProvider(ctx context.Context, id string) ProviderResult {
 func main() {
 	args := os.Args[1:]
 	jsonOut := false
+	plainOut := false
 	var providers []string
 	seen := map[string]bool{}
 	for _, a := range args {
@@ -2112,6 +2129,8 @@ func main() {
 			return
 		case "--json":
 			jsonOut = true
+		case "--plain", "--no-tui":
+			plainOut = true
 		default:
 			if strings.HasPrefix(a, "-") {
 				fmt.Fprintf(os.Stderr, "unknown option: %s\n\n%s", a, usage())
@@ -2134,10 +2153,14 @@ func main() {
 		providers = []string{"chatgpt", "claude", "fireworks", "opencode"}
 	}
 	ctx := context.Background()
-	results := make([]ProviderResult, 0, len(providers))
-	for _, id := range providers {
-		results = append(results, runProvider(ctx, id))
+	if !jsonOut && !plainOut && isTerminal(os.Stdout) {
+		if err := runTUI(providers); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
+	results := fetchAll(ctx, providers)
 	if jsonOut {
 		report := Report{
 			GeneratedAt: nowFunc(),
