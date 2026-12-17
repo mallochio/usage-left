@@ -219,3 +219,7 @@ go test ./...
 ```
 
 The tests use real response shapes from the providers' APIs and CLIs (Codex `wham/usage`, Codex app-server `account/rateLimits/read`, Claude legacy and `limits` payloads, Claude `/usage` text, Nexus `nexusPlanUsage`, OpenCode Go meters and local API) against mock HTTP servers, fake CLI binaries, and temporary credential files/SQLite databases. They also cover the Bubble Tea TUI model, Firecrawl fallback requests against a mock Firecrawl API, Keychain login/logout with a fake `security` binary, the login-backed credential loaders, and provider enable/disable config. The live endpoints were also checked unauthenticated (all return 401 without a key); authenticated live calls require your own logins.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
