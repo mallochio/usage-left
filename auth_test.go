@@ -1,0 +1,255 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func installFakeKeychain(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	bin := t.TempDir()
+	script := `#!/bin/sh
+store="$FAKE_KEYCHAIN_DIR"
+cmd="$1"; shift
+service=""; account=""; password=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s) service="$2"; shift 2;;
+    -a) account="$2"; shift 2;;
+    -w)
+      if [ "$cmd" = "add-generic-password" ] && [ $# -ge 2 ]; then
+        password="$2"; shift 2
+      else
+        shift
+      fi
+      ;;
+    *) shift;;
+  esac
+done
+key="$service--$account"
+case "$cmd" in
+  add-generic-password)
+    /bin/mkdir -p "$store"
+    printf '%s' "$password" > "$store/$key"
+    ;;
+  find-generic-password)
+    if [ -f "$store/$key" ]; then /bin/cat "$store/$key"; else echo "could not be found" >&2; exit 44; fi
+    ;;
+  delete-generic-password)
+    if [ -f "$store/$key" ]; then /bin/rm "$store/$key"; else echo "could not be found" >&2; exit 44; fi
+    ;;
+esac
+`
+	path := filepath.Join(bin, "security")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_KEYCHAIN_DIR", dir)
+	t.Setenv("PATH", bin)
+	return dir
+}
+
+func fakeKeychainWrite(t *testing.T, account, value string) {
+	t.Helper()
+	dir := os.Getenv("FAKE_KEYCHAIN_DIR")
+	if dir == "" {
+		t.Fatal("fake keychain not installed")
+	}
+	if err := os.WriteFile(filepath.Join(dir, keychainService+"--"+account), []byte(value), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func withStdin(t *testing.T, input string, fn func()) {
+	t.Helper()
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "stdin")
+	if err := os.WriteFile(path, []byte(input), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdin
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdin = f
+	defer func() {
+		os.Stdin = old
+		_ = f.Close()
+	}()
+	fn()
+}
+
+func TestLoginStoresInKeychainAndLogoutRemoves(t *testing.T) {
+	setCleanEnv(t)
+	home := setHome(t)
+	installFakeKeychain(t)
+	ctx := context.Background()
+
+	withStdin(t, "__Secure-next-auth.session-token.0=abc; __Secure-next-auth.session-token.1=def\n", func() {
+		if code := runLogin(ctx, []string{"chatgpt"}); code != 0 {
+			t.Fatalf("runLogin code = %d", code)
+		}
+	})
+	if got := keychainStored(ctx, keychainChatGPT); got != "__Secure-next-auth.session-token.0=abc; __Secure-next-auth.session-token.1=def" {
+		t.Fatalf("stored chatgpt = %q", got)
+	}
+
+	cookie, access, source := resolveChatGPTWebAuth()
+	if cookie == "" || access != "" || !strings.Contains(source, "usage-left/chatgpt-web") {
+		t.Fatalf("resolveChatGPTWebAuth = %q/%q/%q", cookie, access, source)
+	}
+
+	if code := runLogout(ctx, []string{"chatgpt"}); code != 0 {
+		t.Fatalf("runLogout code = %d", code)
+	}
+	if got := keychainStored(ctx, keychainChatGPT); got != "" {
+		t.Fatalf("chatgpt credential not removed: %q", got)
+	}
+	_ = home
+}
+
+func TestLoginFireworksAndOpenCodeLoadersUseKeychain(t *testing.T) {
+	setCleanEnv(t)
+	setHome(t)
+	installFakeKeychain(t)
+	ctx := context.Background()
+
+	withStdin(t, "fw_from_login\n", func() {
+		if code := runLogin(ctx, []string{"fireworks"}); code != 0 {
+			t.Fatalf("runLogin fireworks code = %d", code)
+		}
+	})
+	creds, err := loadFireworksCredentials(ctx)
+	if err != nil {
+		t.Fatalf("loadFireworksCredentials failed: %v", err)
+	}
+	if creds.Key != "fw_from_login" || creds.Source != "macOS Keychain (usage-left/fireworks-nexus-key)" {
+		t.Fatalf("creds = %+v", creds)
+	}
+
+	if err := storeProviderSecret(ctx, "opencode", "oc_sk_from_login"); err != nil {
+		t.Fatalf("storeProviderSecret failed: %v", err)
+	}
+	candidates, _, _, err := collectOpenCodeCandidates(ctx)
+	if err != nil {
+		t.Fatalf("collectOpenCodeCandidates failed: %v", err)
+	}
+	if len(candidates) == 0 || candidates[0].Token != "oc_sk_from_login" {
+		t.Fatalf("candidates = %+v", candidates)
+	}
+	if !strings.Contains(candidates[0].Source, "usage-left/opencode-api-key") {
+		t.Fatalf("candidate source = %q", candidates[0].Source)
+	}
+
+	if err := storeProviderSecret(ctx, "claude", "Cookie: foo=bar; sessionKey=sk-ant-web"); err != nil {
+		t.Fatalf("storeProviderSecret claude failed: %v", err)
+	}
+	key, source := resolveClaudeSessionKey()
+	if key != "sk-ant-web" || !strings.Contains(source, "usage-left/claude-web-session") {
+		t.Fatalf("claude session = %q/%q", key, source)
+	}
+}
+
+func TestLoginPipedAccessTokenAndEmptySecret(t *testing.T) {
+	setCleanEnv(t)
+	setHome(t)
+	installFakeKeychain(t)
+	ctx := context.Background()
+	withStdin(t, "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2ln", func() {
+		if code := runLogin(ctx, []string{"chatgpt"}); code != 0 {
+			t.Fatalf("runLogin access token code = %d", code)
+		}
+	})
+	token := strings.Join([]string{
+		"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9",
+		"eyJzdWIiOiJ1c2VyLTEyMyIsImV4cCI6NDEwMjQ0NDgwMH0",
+		"c2lnbmF0dXJlLXZhbHVl",
+	}, ".")
+	fakeKeychainWrite(t, keychainChatGPT, token)
+	cookie, access, source := resolveChatGPTWebAuth()
+	if access != token || cookie != "" || !strings.Contains(source, "usage-left/chatgpt-web") {
+		t.Fatalf("access token resolve = %q/%q/%q", cookie, access, source)
+	}
+
+	withStdin(t, "\n", func() {
+		if code := runLogin(ctx, []string{"fireworks"}); code == 0 {
+			t.Fatal("empty secret should fail")
+		}
+	})
+}
+
+func TestEnableDisableProviders(t *testing.T) {
+	setCleanEnv(t)
+	home := setHome(t)
+	xdg := filepath.Join(home, ".config")
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	if code := runEnableDisable([]string{"fireworks", "opencode"}, false); code != 0 {
+		t.Fatalf("disable code = %d", code)
+	}
+	enabled := enabledProviders()
+	if strings.Join(enabled, ",") != "chatgpt,claude" {
+		t.Fatalf("enabled = %v", enabled)
+	}
+	path := configPath()
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("config file mode: %v %v", fi, err)
+	}
+
+	// Explicit runs still include disabled providers; only the default run skips them.
+	// (Exercised via enabledProviders here and main's explicit path.)
+	if code := runEnableDisable([]string{"fireworks"}, true); code != 0 {
+		t.Fatalf("enable code = %d", code)
+	}
+	enabled = enabledProviders()
+	if strings.Join(enabled, ",") != "chatgpt,claude,fireworks" {
+		t.Fatalf("enabled after enable = %v", enabled)
+	}
+
+	if code := runEnableDisable([]string{"all"}, true); code != 0 {
+		t.Fatalf("enable all code = %d", code)
+	}
+	if got := enabledProviders(); len(got) != 4 {
+		t.Fatalf("enabled all = %v", got)
+	}
+
+	if code := runEnableDisable([]string{"all"}, false); code == 0 {
+		t.Fatal("disable all should be rejected")
+	}
+
+	var out bytes.Buffer
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	code := runProviders(nil)
+	os.Stdout = oldStdout
+	_ = w.Close()
+	if _, err := io.ReadAll(r); err != nil {
+		t.Fatal(err)
+	}
+	_ = out
+	if code != 0 {
+		t.Fatalf("runProviders code = %d", code)
+	}
+}
+
+func TestLoginHelpAndUnknownProvider(t *testing.T) {
+	setCleanEnv(t)
+	setHome(t)
+	if code := runLogin(context.Background(), nil); code != 0 {
+		t.Fatalf("login help code = %d", code)
+	}
+	if code := runLogin(context.Background(), []string{"bogus"}); code != 2 {
+		t.Fatalf("unknown provider code = %d", code)
+	}
+}

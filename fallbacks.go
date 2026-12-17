@@ -241,6 +241,11 @@ func normalizeChatGPTCookie(raw string) string {
 	return v
 }
 
+func looksLikeJWT(s string) bool {
+	parts := strings.Split(strings.TrimSpace(s), ".")
+	return len(parts) == 3 && len(parts[0]) > 8 && len(parts[1]) > 8 && len(parts[2]) > 8
+}
+
 func resolveChatGPTWebAuth() (cookie, access, source string) {
 	for _, name := range []string{"CHATGPT_SESSION_COOKIE", "CHATGPT_COOKIE"} {
 		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
@@ -259,6 +264,17 @@ func resolveChatGPTWebAuth() (cookie, access, source string) {
 		access = v
 		if source == "" {
 			source = "env CHATGPT_ACCESS_TOKEN"
+		}
+	}
+	if cookie == "" && access == "" {
+		if stored := strings.TrimSpace(keychainStored(context.Background(), keychainChatGPT)); stored != "" {
+			stored = regexp.MustCompile(`(?i)^bearer\s+`).ReplaceAllString(stored, "")
+			if looksLikeJWT(stored) {
+				access = stored
+			} else {
+				cookie = normalizeChatGPTCookie(stored)
+			}
+			source = "macOS Keychain (usage-left/chatgpt-web)"
 		}
 	}
 	return cookie, access, source
@@ -356,9 +372,19 @@ func chatgptWebUsage(ctx context.Context) (ProviderResult, bool, error) {
 
 // ---------- Claude fallbacks ----------
 
+func normalizeClaudeSessionKey(raw string) string {
+	v := strings.TrimSpace(raw)
+	v = regexp.MustCompile(`(?i)^cookie:\s*`).ReplaceAllString(v, "")
+	re := regexp.MustCompile(`(?:^|;\s*)sessionKey=([^;\s]+)`)
+	if m := re.FindStringSubmatch(v); len(m) == 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return v
+}
+
 func resolveClaudeSessionKey() (key, source string) {
 	for _, name := range []string{"CLAUDE_AI_SESSION_KEY", "CLAUDE_WEB_SESSION_KEY", "CLAUDE_SESSION_KEY"} {
-		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		if v := normalizeClaudeSessionKey(os.Getenv(name)); v != "" {
 			return v, "env " + name
 		}
 	}
@@ -370,6 +396,9 @@ func resolveClaudeSessionKey() (key, source string) {
 				return strings.TrimSpace(m[1]), "env " + name
 			}
 		}
+	}
+	if stored := normalizeClaudeSessionKey(keychainStored(context.Background(), keychainClaude)); stored != "" {
+		return stored, "macOS Keychain (usage-left/claude-web-session)"
 	}
 	return "", ""
 }

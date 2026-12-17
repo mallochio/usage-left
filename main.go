@@ -29,7 +29,7 @@ import (
 	"time"
 )
 
-const version = "1.2.0"
+const version = "1.3.0"
 
 var (
 	httpClient = &http.Client{Timeout: 15 * time.Second}
@@ -567,7 +567,7 @@ func loadCodexCredentials(ctx context.Context) (*codexCredentials, error) {
 	if fileErr != nil {
 		return nil, fileErr
 	}
-	return nil, fmt.Errorf("no Codex login found at %s or in macOS Keychain (Codex Auth). Run `codex login` first.", authPath)
+	return nil, fmt.Errorf("no Codex login found at %s or in macOS Keychain (Codex Auth). Run `codex login` first, or run `usage-left login chatgpt` to store a ChatGPT web session cookie.", authPath)
 }
 
 var (
@@ -1243,6 +1243,9 @@ func loadFireworksCredentials(ctx context.Context) (*fireworksCredentials, error
 			return &fireworksCredentials{Key: v, Source: "env " + name}, nil
 		}
 	}
+	if stored := keychainStored(ctx, keychainFireworks); stored != "" {
+		return &fireworksCredentials{Key: stored, Source: "macOS Keychain (usage-left/fireworks-nexus-key)"}, nil
+	}
 	if pw := keychainPassword(ctx, "FireworksAI", "fireworks-api-key"); pw != "" {
 		return &fireworksCredentials{Key: pw, Source: "macOS Keychain (FireworksAI / fireworks-api-key)"}, nil
 	}
@@ -1271,7 +1274,7 @@ func loadFireworksCredentials(ctx context.Context) (*fireworksCredentials, error
 			}
 		}
 	}
-	return nil, errors.New("no Fireworks Nexus key found. Run `nexus login` (Nexus CLI) or the Nexus desktop app, or set FIREWORKS_NEXUS_KEY.")
+	return nil, errors.New("no Fireworks Nexus key found. Run `nexus login` (Nexus CLI) or the Nexus desktop app, set FIREWORKS_NEXUS_KEY, or run `usage-left login fireworks`.")
 }
 
 type fireworksPlan struct {
@@ -1762,6 +1765,9 @@ func collectOpenCodeCandidates(ctx context.Context) (candidates []opencodeCandid
 	if key := strings.TrimSpace(os.Getenv("OPENCODE_API_KEY")); key != "" {
 		candidates = append(candidates, opencodeCandidate{Token: key, Source: "env OPENCODE_API_KEY", Kind: "key"})
 	}
+	if stored := strings.TrimSpace(keychainStored(ctx, keychainOpenCode)); stored != "" {
+		candidates = append(candidates, opencodeCandidate{Token: stored, Source: "macOS Keychain (usage-left/opencode-api-key)", Kind: "key"})
+	}
 	if blob := strings.TrimSpace(os.Getenv("OPENCODE_AUTH_CONTENT")); blob != "" {
 		if cs, ok := parseOpenCodeAuthBlob([]byte(blob), "env OPENCODE_AUTH_CONTENT"); ok {
 			candidates = append(candidates, cs...)
@@ -1850,7 +1856,7 @@ func fetchOpenCodePrimary(ctx context.Context) ProviderResult {
 		if sawExpired {
 			res.Error = "OpenCode login has expired. Run `opencode` (or `opencode auth login`) to refresh it, or set OPENCODE_API_KEY."
 		} else {
-			res.Error = "no OpenCode Go credential found. Run `opencode auth login` / `/connect` in OpenCode, or set OPENCODE_API_KEY."
+			res.Error = "no OpenCode Go credential found. Run `opencode auth login` / `/connect` in OpenCode, set OPENCODE_API_KEY, or run `usage-left login opencode`."
 		}
 		return res
 	}
@@ -2061,12 +2067,21 @@ func usage() string {
 
 Usage:
   usage-left [--json | --plain] [provider ...]
+  usage-left login <provider>      store a cookie/API key in the macOS Keychain
+  usage-left logout <provider>     remove a stored credential
+  usage-left enable|disable <provider>
+                                    show or skip a provider in the default run
+  usage-left providers [--json]    list providers and their enabled state
 
 Providers:
   chatgpt    (alias: codex)
   claude
   fireworks  (alias: nexus)
   opencode   (aliases: go, opencode-go)
+
+A plain "usage-left" run checks every enabled provider; disabled providers are
+skipped unless you name them explicitly. Toggle with enable/disable, and see
+the current list with "usage-left providers".
 
 Options:
   --json       Print machine-readable JSON
@@ -2078,9 +2093,11 @@ In a terminal usage-left opens an interactive TUI (r refresh, tab filter,
 a all, 1-4 filter to a provider, q quit). Piped output uses plain text.
 
 Credentials are read from each provider's own local login files, the macOS
-Keychain, or environment variables. Nothing is written to disk. If a primary
-source fails, local CLI, web-session cookie, and (when FIRECRAWL_API_KEY is set)
-Firecrawl scrapers are tried.
+Keychain, or environment variables. "usage-left login" stores a pasted cookie or
+API key in the macOS Keychain (service "usage-left"), so Codex, Nexus, or
+OpenCode CLIs are not required. If a primary source fails, local CLI,
+web-session cookie, and (when FIRECRAWL_API_KEY is set) Firecrawl scrapers are
+tried.
 `
 }
 
@@ -2115,6 +2132,20 @@ func runProvider(ctx context.Context, id string) ProviderResult {
 
 func main() {
 	args := os.Args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "login", "auth":
+			os.Exit(runLogin(context.Background(), args[1:]))
+		case "logout":
+			os.Exit(runLogout(context.Background(), args[1:]))
+		case "enable":
+			os.Exit(runEnableDisable(args[1:], true))
+		case "disable":
+			os.Exit(runEnableDisable(args[1:], false))
+		case "providers":
+			os.Exit(runProviders(args[1:]))
+		}
+	}
 	jsonOut := false
 	plainOut := false
 	var providers []string
@@ -2150,7 +2181,11 @@ func main() {
 		}
 	}
 	if len(providers) == 0 {
-		providers = []string{"chatgpt", "claude", "fireworks", "opencode"}
+		providers = enabledProviders()
+		if len(providers) == 0 {
+			fmt.Fprintln(os.Stderr, "Every provider is disabled. Re-enable one with `usage-left enable <provider>` or list them with `usage-left providers`.")
+			os.Exit(1)
+		}
 	}
 	ctx := context.Background()
 	if !jsonOut && !plainOut && isTerminal(os.Stdout) {
