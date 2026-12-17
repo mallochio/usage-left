@@ -741,7 +741,7 @@ func opencodeLocalUsage(ctx context.Context) (ProviderResult, bool, error) {
 		Name:    "OpenCode Go",
 		OK:      true,
 		Plan:    "Go",
-		Source:  "opencode local API (/api/experimental/usage/limits)",
+		Source:  "opencode local API",
 		Windows: windows,
 	}
 	if findWindow(windows, "Weekly", "") == nil {
