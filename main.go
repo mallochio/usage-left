@@ -29,7 +29,7 @@ import (
 	"time"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 var (
 	httpClient = &http.Client{Timeout: 15 * time.Second}
@@ -687,7 +687,7 @@ func codexWindowToWindow(w *codexWindow, scope string, now time.Time) *Window {
 	return &win
 }
 
-func fetchChatGPT(ctx context.Context) ProviderResult {
+func fetchChatGPTPrimary(ctx context.Context) ProviderResult {
 	res := ProviderResult{ID: "chatgpt", Name: "ChatGPT"}
 	creds, err := loadCodexCredentials(ctx)
 	if err != nil {
@@ -722,6 +722,11 @@ func fetchChatGPT(ctx context.Context) ProviderResult {
 		res.Error = "ChatGPT returned an unexpected response shape (could not decode JSON)."
 		return res
 	}
+	return buildChatGPTResult(payload, creds.Plan, creds.Email, creds.Source)
+}
+
+func buildChatGPTResult(payload codexUsageResponse, planFallback, emailFallback, source string) ProviderResult {
+	res := ProviderResult{ID: "chatgpt", Name: "ChatGPT", Source: source}
 	now := nowFunc()
 	var windows []Window
 	add := func(w *Window) {
@@ -786,8 +791,8 @@ func fetchChatGPT(ctx context.Context) ProviderResult {
 	}
 	sortWindows(windows)
 	res.OK = true
-	res.Plan = firstNonEmpty(payload.PlanType, creds.Plan)
-	res.Account = firstNonEmpty(payload.Email, creds.Email)
+	res.Plan = firstNonEmpty(payload.PlanType, planFallback)
+	res.Account = firstNonEmpty(payload.Email, emailFallback)
 	res.Windows = windows
 
 	if findWindow(windows, "Weekly", "") == nil {
@@ -812,6 +817,28 @@ func fetchChatGPT(ctx context.Context) ProviderResult {
 		}
 	}
 	return res
+}
+
+func fetchChatGPT(ctx context.Context) ProviderResult {
+	primary := fetchChatGPTPrimary(ctx)
+	if primary.OK {
+		return primary
+	}
+	var failures []string
+	if res, attempted, err := codexAppServerUsage(ctx); err == nil && res.OK {
+		return res
+	} else if attempted {
+		failures = append(failures, "codex app-server: "+fallbackFailure(err, res))
+	}
+	if res, attempted, err := chatgptWebUsage(ctx); err == nil && res.OK {
+		return res
+	} else if attempted {
+		failures = append(failures, "ChatGPT web session: "+fallbackFailure(err, res))
+	}
+	if len(failures) > 0 {
+		primary.Error = primary.Error + " Fallbacks failed: " + strings.Join(failures, "; ") + "."
+	}
+	return primary
 }
 
 func rawJSONScalarString(raw json.RawMessage) string {
@@ -1019,7 +1046,7 @@ func claudeScopeName(l claudeLimit) string {
 	return ""
 }
 
-func fetchClaude(ctx context.Context) ProviderResult {
+func fetchClaudePrimary(ctx context.Context) ProviderResult {
 	res := ProviderResult{ID: "claude", Name: "Claude"}
 	creds, err := loadClaudeCredentials(ctx)
 	if err != nil {
@@ -1072,6 +1099,11 @@ func fetchClaude(ctx context.Context) ProviderResult {
 		res.Error = "Claude returned an unexpected response shape (could not decode JSON)."
 		return res
 	}
+	return buildClaudeResult(payload, res.Plan, creds.Source)
+}
+
+func buildClaudeResult(payload claudeUsageResponse, plan, source string) ProviderResult {
+	res := ProviderResult{ID: "claude", Name: "Claude", Source: source, Plan: plan}
 	var windows []Window
 	seenSession, seenWeeklyAll := false, false
 	for _, l := range payload.Limits {
@@ -1145,6 +1177,30 @@ func fetchClaude(ctx context.Context) ProviderResult {
 		res.Notes = append(res.Notes, "Extra usage credits are enabled and billed separately.")
 	}
 	return res
+}
+
+func fetchClaude(ctx context.Context) ProviderResult {
+	primary := fetchClaudePrimary(ctx)
+	if primary.OK {
+		return primary
+	}
+	plan := primary.Plan
+	var failures []string
+	if res, attempted, err := claudeWebUsage(ctx); err == nil && res.OK {
+		res.Plan = firstNonEmpty(res.Plan, plan)
+		return res
+	} else if attempted {
+		failures = append(failures, "Claude web session: "+fallbackFailure(err, res))
+	}
+	if res, attempted, err := claudeCLIUsage(ctx, plan); err == nil && res.OK {
+		return res
+	} else if attempted {
+		failures = append(failures, "claude CLI: "+fallbackFailure(err, res))
+	}
+	if len(failures) > 0 {
+		primary.Error = primary.Error + " Fallbacks failed: " + strings.Join(failures, "; ") + "."
+	}
+	return primary
 }
 
 // ---------- Fireworks Nexus ----------
@@ -1772,7 +1828,7 @@ type opencodeUsageResponse struct {
 	} `json:"usage"`
 }
 
-func fetchOpenCode(ctx context.Context) ProviderResult {
+func fetchOpenCodePrimary(ctx context.Context) ProviderResult {
 	res := ProviderResult{ID: "opencode", Name: "OpenCode Go"}
 	candidates, _, sawExpired, err := collectOpenCodeCandidates(ctx)
 	if err != nil && len(candidates) == 0 {
@@ -2007,7 +2063,8 @@ Options:
   --version    Show version
 
 Credentials are read from each provider's own local login files, the macOS
-Keychain, or environment variables. Nothing is written to disk.
+Keychain, or environment variables. Nothing is written to disk. If a primary
+source fails, local CLI and web-session cookie fallbacks are tried.
 `
 }
 
@@ -2096,4 +2153,21 @@ func main() {
 		return
 	}
 	fmt.Print(renderText(results))
+}
+
+func fetchOpenCode(ctx context.Context) ProviderResult {
+	primary := fetchOpenCodePrimary(ctx)
+	if primary.OK {
+		return primary
+	}
+	var failures []string
+	if res, attempted, err := opencodeLocalUsage(ctx); err == nil && res.OK {
+		return res
+	} else if attempted {
+		failures = append(failures, "opencode local API: "+fallbackFailure(err, res))
+	}
+	if len(failures) > 0 {
+		primary.Error = primary.Error + " Fallbacks failed: " + strings.Join(failures, "; ") + "."
+	}
+	return primary
 }

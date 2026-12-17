@@ -44,10 +44,10 @@ OpenCode Go (Go) · via ~/.local/share/opencode/opencode.db
 
 | Provider | Windows exposed | Amount | Credential source | Status |
 | --- | --- | --- | --- | --- |
-| **ChatGPT** | 5-hour + weekly; monthly only when the plan reports one (e.g. Free) | % of allowance; credit balance shown separately | `~/.codex/auth.json` (or `$CODEX_HOME/auth.json`), macOS Keychain `Codex Auth` | Works for what the API reports. Typical Plus/Pro plans have no monthly token window. |
-| **Claude** | 5-hour + weekly, plus model-scoped weekly limits when present (e.g. Fable) | % of allowance | `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR`), macOS Keychain `Claude Code-credentials` | Works. Claude plans have no monthly token allowance. |
-| **Fireworks Nexus Pro** | 5-hour rolling + monthly | % of included usage | macOS Keychain `FireworksAI` / `fireworks-api-key`, `FIREWORKS_NEXUS_KEY`, `~/.nexus/config.json`, or `nexus key export --stored-only` | Works for Pro/Team seats. No weekly window is exposed. Uses the same private gateway endpoints as the Nexus desktop app. |
-| **OpenCode Go** | 5-hour rolling + weekly + monthly | % of allowance | `OPENCODE_API_KEY`, `OPENCODE_AUTH_CONTENT`, OpenCode 2 SQLite DB `~/.local/share/opencode/opencode.db`, legacy `auth.json`, or OpenCode config | Works fully. |
+| **ChatGPT** | 5-hour + weekly; monthly only when the plan reports one (e.g. Free) | % of allowance; credit balance shown separately | `~/.codex/auth.json` (or `$CODEX_HOME/auth.json`), macOS Keychain `Codex Auth`; fallbacks: `codex app-server`, ChatGPT web session cookie | Works for what the API reports. Typical Plus/Pro plans have no monthly token window. |
+| **Claude** | 5-hour + weekly, plus model-scoped weekly limits when present (e.g. Fable) | % of allowance | `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR`), macOS Keychain `Claude Code-credentials`; fallbacks: claude.ai web session key, `claude -p "/usage"` text scraper | Works. Claude plans have no monthly token allowance. |
+| **Fireworks Nexus Pro** | 5-hour rolling + monthly | % of included usage | macOS Keychain `FireworksAI` / `fireworks-api-key`, `FIREWORKS_NEXUS_KEY`, `~/.nexus/config.json`, or `nexus key export --stored-only` | Works for Pro/Team seats. No weekly window is exposed. Already scrapes the same private gateway endpoints as the Nexus desktop app. |
+| **OpenCode Go** | 5-hour rolling + weekly + monthly | % of allowance | `OPENCODE_API_KEY`, `OPENCODE_AUTH_CONTENT`, OpenCode 2 SQLite DB `~/.local/share/opencode/opencode.db`, legacy `auth.json`, or OpenCode config; fallback: local OpenCode API | Works fully. |
 
 ## Setup per provider
 
@@ -129,6 +129,23 @@ Authorization: Bearer <key or OAuth access token>
 
 and falls back to `/zen/go/v1/usage` if needed. Console OAuth sign-ins send the workspace in `x-opencode-org-id`. OpenCode 2 stores live credentials in SQLite; when that store exists, the stale legacy `auth.json` is ignored, matching OpenCode's own behavior. The response has `rolling` (5-hour), `weekly`, and `monthly` meters.
 
+## Fallback scrapers
+
+When a primary source fails, `usage-left` tries ad hoc local scrapers before giving up. The `via ...` line in the output says which source answered.
+
+- **ChatGPT**
+  1. `codex app-server --stdio` JSON-RPC `account/rateLimits/read`, if `codex` is on `PATH`. This uses Codex's own login and refreshes its token the way Codex does.
+  2. ChatGPT web session cookie: set `CHATGPT_SESSION_COOKIE` (or `CHATGPT_COOKIE`) to the full `Cookie:` header from a logged-in chatgpt.com request, or `CHATGPT_SESSION_TOKEN` to the bare `__Secure-next-auth.session-token` value, or `CHATGPT_ACCESS_TOKEN` to a bearer token. `usage-left` exchanges the cookie at `/api/auth/session` and calls `/backend-api/wham/usage`. Copy the `.0` / `.1` session-token shards and `oai-sc` if present; partial cookies will fail.
+- **Claude**
+  1. claude.ai web session key: set `CLAUDE_AI_SESSION_KEY` / `CLAUDE_WEB_SESSION_KEY` / `CLAUDE_SESSION_KEY`, or `CLAUDE_WEB_COOKIE` / `CLAUDE_SESSION_COOKIE` containing `sessionKey=...`. It calls `/api/organizations`, picks the org with the `chat` capability, then calls `/api/organizations/{id}/usage`. Claude.ai may answer a Cloudflare challenge to a plain HTTP client; if that happens, the CLI fallback is tried next.
+  2. `claude -p "/usage" --output-format json` text scraper, if `claude` is on `PATH`. It parses the `Current session`, `Current week (all models)`, and per-model weekly lines. This is handled locally by Claude Code and spends no quota.
+- **OpenCode Go**
+  - `opencode api GET /api/experimental/usage/limits`, if `opencode` is on `PATH`, reading the local OpenCode server's Go meters.
+- **Fireworks Nexus Pro**
+  - Already uses the same private gateway endpoints as the Nexus desktop app, so there is no additional web scraper. Key lookup falls back through env, Keychain, `~/.nexus/config.json`, and `nexus key export --stored-only`.
+
+Web-session and CLI scrapers rely on undocumented or UI-level behavior and may break when the provider changes its app. The primary API/CLI paths are tried first.
+
 ## Credentials and safety
 
 - Credentials are read in memory on every run; nothing is cached or written to disk.
@@ -143,4 +160,4 @@ and falls back to `/zen/go/v1/usage` if needed. Console OAuth sign-ins send the 
 go test ./...
 ```
 
-The tests use real response shapes from the providers' APIs and CLIs (Codex `wham/usage`, Claude legacy and `limits` payloads, Nexus `nexusPlanUsage`, OpenCode Go meters) against mock HTTP servers and temporary credential files/SQLite databases. The live endpoints were also checked unauthenticated (all return 401 without a key); authenticated live calls require your own logins.
+The tests use real response shapes from the providers' APIs and CLIs (Codex `wham/usage`, Codex app-server `account/rateLimits/read`, Claude legacy and `limits` payloads, Claude `/usage` text, Nexus `nexusPlanUsage`, OpenCode Go meters and local API) against mock HTTP servers, fake CLI binaries, and temporary credential files/SQLite databases. The live endpoints were also checked unauthenticated (all return 401 without a key); authenticated live calls require your own logins.

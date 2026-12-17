@@ -23,6 +23,9 @@ func setCleanEnv(t *testing.T) {
 		"OPENCODE_API_KEY", "OPENCODE_AUTH_CONTENT", "OPENCODE_CONFIG",
 		"OPENCODE_CONFIG_CONTENT", "OPENCODE_DB",
 		"FIREWORKS_NEXUS_KEY", "FIREWORKS_NEXUS_API_KEY", "NEXUS_GATEWAY_URL",
+		"CHATGPT_SESSION_COOKIE", "CHATGPT_COOKIE", "CHATGPT_SESSION_TOKEN", "CHATGPT_ACCESS_TOKEN",
+		"CLAUDE_AI_SESSION_KEY", "CLAUDE_WEB_SESSION_KEY", "CLAUDE_SESSION_KEY",
+		"CLAUDE_WEB_COOKIE", "CLAUDE_SESSION_COOKIE",
 	} {
 		t.Setenv(k, "")
 	}
@@ -432,6 +435,7 @@ func TestClaudeScopedLimitDoesNotHideLegacyWeekly(t *testing.T) {
 
 func TestClaudeExpiredAndScopeChecks(t *testing.T) {
 	setCleanEnv(t)
+	setEmptyPath(t)
 	home := setHome(t)
 	// Expired token: should fail before any network call.
 	writeFile(t, filepath.Join(home, ".claude", ".credentials.json"),
