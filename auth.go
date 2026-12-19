@@ -31,10 +31,10 @@ var cookiePrefixRe = regexp.MustCompile(`(?i)^cookie:\s*`)
 
 // ---------- Keychain storage ----------
 
+// securityQuote quotes one argument for a `security -i` input line. That
+// parser treats a backslash as an escape inside single and double quotes
+// alike, so backslashes are always escaped.
 func securityQuote(v string) string {
-	if !strings.Contains(v, "'") {
-		return "'" + v + "'"
-	}
 	escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(v)
 	return `"` + escaped + `"`
 }

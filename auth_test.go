@@ -253,3 +253,92 @@ func TestLoginHelpAndUnknownProvider(t *testing.T) {
 		t.Fatalf("unknown provider code = %d", code)
 	}
 }
+
+// securityInteractiveSplit mirrors split_line in Apple's SecurityTool
+// (SecurityTool/macOS/security.c), the parser `security -i` applies to each
+// input line: a backslash escapes the next byte in bare and quoted arguments
+// alike, whichever quote character opened the argument.
+func securityInteractiveSplit(line string) []string {
+	const (
+		skipWS = iota
+		readArg
+		readArgEscaped
+		quotedArg
+		quotedArgEscaped
+	)
+	isSpace := func(c byte) bool { return c == ' ' || (c >= '\t' && c <= '\r') }
+	var args []string
+	var cur []byte
+	var quote byte
+	state := skipWS
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch state {
+		case skipWS:
+			if isSpace(c) {
+				continue
+			}
+			cur = cur[:0]
+			if c == '"' || c == '\'' {
+				quote = c
+				state = quotedArg
+				continue
+			}
+			state = readArg
+			fallthrough
+		case readArg:
+			switch {
+			case c == '\\':
+				state = readArgEscaped
+			case isSpace(c):
+				args = append(args, string(cur))
+				state = skipWS
+			default:
+				cur = append(cur, c)
+			}
+		case quotedArg:
+			switch c {
+			case '\\':
+				state = quotedArgEscaped
+			case quote:
+				args = append(args, string(cur))
+				state = skipWS
+			default:
+				cur = append(cur, c)
+			}
+		case readArgEscaped:
+			cur = append(cur, c)
+			state = readArg
+		case quotedArgEscaped:
+			cur = append(cur, c)
+			state = quotedArg
+		}
+	}
+	if state != skipWS {
+		args = append(args, string(cur))
+	}
+	return args
+}
+
+func TestSecurityQuoteSurvivesInteractiveParser(t *testing.T) {
+	secrets := []string{
+		"fw_plainkey",
+		"a=b; c=d e",
+		`it's "quoted"`,
+		`back\slash`,
+		`trailing\`,
+		`both ' and \ and "`,
+	}
+	for _, secret := range secrets {
+		line := "add-generic-password -U -s " + securityQuote(keychainService) +
+			" -a " + securityQuote(keychainChatGPT) + " -w " + securityQuote(secret)
+		args := securityInteractiveSplit(line)
+		if len(args) != 8 {
+			t.Errorf("secret %q: parsed %d arguments, want 8: %q", secret, len(args), args)
+			continue
+		}
+		if got := args[7]; got != secret {
+			t.Errorf("secret %q would be stored as %q", secret, got)
+		}
+	}
+}
