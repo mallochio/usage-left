@@ -53,16 +53,37 @@ func securityCombined(ctx context.Context, args []string, stdin string) (string,
 	return out.String(), err
 }
 
+// securityMaxLine is the longest input line `security -i` runs as one command.
+// Its line buffer holds 4096 bytes, and it runs whatever is left of a longer
+// line as further commands (readline.c in Apple's SecurityTool).
+const securityMaxLine = 4095
+
+// securityInteractive says whether to try `security -i` first. Tests set it.
+var securityInteractive = runtime.GOOS == "darwin"
+
+// securityAddLine is the `security -i` input line that stores secret.
+func securityAddLine(account, secret string) string {
+	return fmt.Sprintf("add-generic-password -U -s %s -a %s -w %s\n",
+		securityQuote(keychainService), securityQuote(account), securityQuote(secret))
+}
+
 func keychainStore(ctx context.Context, account, secret string) error {
+	// `security -i` runs every input line as a command and stops reading an
+	// argument at a NUL byte, so such a secret must never reach it.
+	if strings.ContainsAny(secret, "\r\n\x00") {
+		return errors.New("the credential contains a line break or NUL byte; nothing was stored. Paste it as a single line")
+	}
 	if _, err := exec.LookPath("security"); err != nil {
 		return errors.New("macOS Keychain (`security`) is not available on this system; use environment variables instead")
 	}
-	if runtime.GOOS == "darwin" {
-		// Prefer interactive mode so the secret never appears in `ps` output.
-		line := fmt.Sprintf("add-generic-password -U -s %s -a %s -w %s\n",
-			securityQuote(keychainService), securityQuote(account), securityQuote(secret))
-		if _, err := securityCombined(ctx, []string{"-i"}, line); err == nil {
-			return nil
+	if securityInteractive {
+		// Interactive mode keeps the secret out of `ps` output, but only for a
+		// line that fits its buffer. A longer secret, such as a ChatGPT cookie
+		// with sharded session tokens, is passed as an argument below.
+		if line := securityAddLine(account, secret); len(line) <= securityMaxLine {
+			if _, err := securityCombined(ctx, []string{"-i"}, line); err == nil {
+				return nil
+			}
 		}
 	}
 	out, err := securityCombined(ctx, []string{

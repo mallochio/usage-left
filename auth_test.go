@@ -14,8 +14,19 @@ func installFakeKeychain(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	bin := t.TempDir()
+	// The fake logs how each call arrived. For "-i" it reads one command line
+	// from stdin and lets the shell split it, which matches the real parser
+	// for the quoting securityQuote produces as long as the secret has no $ or
+	// backquote.
 	script := `#!/bin/sh
 store="$FAKE_KEYCHAIN_DIR"
+if [ "$1" = "-i" ]; then
+  echo interactive >> "$FAKE_KEYCHAIN_LOG"
+  IFS= read -r line || exit 0
+  eval "set -- $line"
+else
+  echo "$1" >> "$FAKE_KEYCHAIN_LOG"
+fi
 cmd="$1"; shift
 service=""; account=""; password=""
 while [ $# -gt 0 ]; do
@@ -51,8 +62,24 @@ esac
 		t.Fatal(err)
 	}
 	t.Setenv("FAKE_KEYCHAIN_DIR", dir)
+	t.Setenv("FAKE_KEYCHAIN_LOG", filepath.Join(bin, "calls.log"))
 	t.Setenv("PATH", bin)
 	return dir
+}
+
+// takeFakeKeychainCalls returns how the fake was called since the last take:
+// "interactive" for `security -i`, otherwise the subcommand.
+func takeFakeKeychainCalls(t *testing.T) []string {
+	t.Helper()
+	path := os.Getenv("FAKE_KEYCHAIN_LOG")
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Fields(string(data))
 }
 
 func fakeKeychainWrite(t *testing.T, account, value string) {
@@ -330,15 +357,73 @@ func TestSecurityQuoteSurvivesInteractiveParser(t *testing.T) {
 		`both ' and \ and "`,
 	}
 	for _, secret := range secrets {
-		line := "add-generic-password -U -s " + securityQuote(keychainService) +
-			" -a " + securityQuote(keychainChatGPT) + " -w " + securityQuote(secret)
-		args := securityInteractiveSplit(line)
+		args := securityInteractiveSplit(strings.TrimSuffix(securityAddLine(keychainChatGPT, secret), "\n"))
 		if len(args) != 8 {
 			t.Errorf("secret %q: parsed %d arguments, want 8: %q", secret, len(args), args)
 			continue
 		}
 		if got := args[7]; got != secret {
 			t.Errorf("secret %q would be stored as %q", secret, got)
+		}
+	}
+}
+
+func forceSecurityInteractive(t *testing.T) {
+	t.Helper()
+	old := securityInteractive
+	securityInteractive = true
+	t.Cleanup(func() { securityInteractive = old })
+}
+
+func TestKeychainStoreKeepsLongSecretsOffTheInteractiveLine(t *testing.T) {
+	setCleanEnv(t)
+	setHome(t)
+	installFakeKeychain(t)
+	forceSecurityInteractive(t)
+	ctx := context.Background()
+
+	// The longest secret whose line `security -i` still reads as one command.
+	fits := strings.Repeat("a", securityMaxLine-len(securityAddLine(keychainChatGPT, "")))
+	for _, tc := range []struct {
+		name, secret, want string
+	}{
+		{"quoted", `it's "quoted" back\slash`, "interactive"},
+		{"fits the line", fits, "interactive"},
+		{"one byte over", fits + "a", "add-generic-password"},
+		{"sharded cookie", "__Secure-next-auth.session-token.0=" + strings.Repeat("b", 5000), "add-generic-password"},
+	} {
+		takeFakeKeychainCalls(t)
+		if err := keychainStore(ctx, keychainChatGPT, tc.secret); err != nil {
+			t.Fatalf("%s: keychainStore failed: %v", tc.name, err)
+		}
+		if calls := takeFakeKeychainCalls(t); len(calls) != 1 || calls[0] != tc.want {
+			t.Errorf("%s: security calls = %q, want one %q", tc.name, calls, tc.want)
+		}
+		if got := keychainStored(ctx, keychainChatGPT); got != tc.secret {
+			t.Errorf("%s: stored %d bytes, want the %d-byte secret unchanged", tc.name, len(got), len(tc.secret))
+		}
+	}
+}
+
+func TestLoginRefusesSecretsThatSecurityWouldSplit(t *testing.T) {
+	setCleanEnv(t)
+	setHome(t)
+	installFakeKeychain(t)
+	forceSecurityInteractive(t)
+	ctx := context.Background()
+
+	for _, input := range []string{"fw_first\ndelete-keychain\n", "fw_first\rsecond", "fw_first\x00second"} {
+		takeFakeKeychainCalls(t)
+		withStdin(t, input, func() {
+			if code := runLogin(ctx, []string{"fireworks"}); code == 0 {
+				t.Errorf("login with %q should fail", input)
+			}
+		})
+		if calls := takeFakeKeychainCalls(t); len(calls) != 0 {
+			t.Errorf("login with %q reached security: %q", input, calls)
+		}
+		if got := keychainStored(ctx, keychainFireworks); got != "" {
+			t.Errorf("login with %q stored %q", input, got)
 		}
 	}
 }
