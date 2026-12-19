@@ -14,7 +14,11 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,3 +31,46 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test ./...
+      # The Go tests use a fake `security`. This step runs `usage-left login`
+      # against the real one. It replaces the default keychain with a temporary
+      # one, so run it only on a CI runner, never on your own Mac.
+      - name: Store credentials through the real Keychain
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/usage-left"
+          go build -o "$bin" .
+          kc="$RUNNER_TEMP/usage-left-ci.keychain-db"
+          security create-keychain -p ci "$kc"
+          security set-keychain-settings "$kc"
+          security unlock-keychain -p ci "$kc"
+          security list-keychains -d user -s "$kc"
+          security default-keychain -d user -s "$kc"
+
+          stored() { security find-generic-password -s usage-left -a "$1" -w; }
+          roundtrip() { # provider, Keychain account, secret
+            printf '%s' "$3" | "$bin" login "$1" >/dev/null
+            got="$(stored "$2")"
+            if [ "$got" != "$3" ]; then
+              echo "::error::$1: stored ${#got} bytes, want the ${#3}-byte secret unchanged"
+              exit 1
+            fi
+            echo "ok: $1 secret of ${#3} bytes stored unchanged"
+          }
+
+          roundtrip fireworks fireworks-nexus-key 'fw_plain_key'
+          roundtrip fireworks fireworks-nexus-key "it's \"quoted\" back\\slash and trailing\\"
+          roundtrip opencode opencode-api-key 'a=b; c=d e'
+          long="__Secure-next-auth.session-token.0=$(head -c 5000 /dev/zero | tr '\0' b)"
+          roundtrip chatgpt chatgpt-web "$long"
+
+          before="$(stored fireworks-nexus-key)"
+          if printf 'fw_first\nsecond\n' | "$bin" login fireworks; then
+            echo "::error::a multi-line credential was accepted"
+            exit 1
+          fi
+          if [ "$(stored fireworks-nexus-key)" != "$before" ]; then
+            echo "::error::a refused credential changed the stored one"
+            exit 1
+          fi
+          echo "ok: multi-line credential refused, stored value unchanged"
